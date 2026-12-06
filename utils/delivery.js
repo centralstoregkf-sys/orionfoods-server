@@ -1,24 +1,35 @@
 const { fail } = require("./httpError");
 
-const DELIVERY_PINCODE = "682048";
+const DELIVERY_PINCODES = [
+  "682048",
+  "682303",
+  "682030",
+  "682042",
+  "682037",
+  "683565",
+];
 
-/* Kitchen: Golden Cassia Business Hotel, Kakkanad (same value as the frontend file). */
+/* Kitchen: Golden Cassia Business Hotel, Kakkanad */
 const KITCHEN_LOCATION = { lat: 10.0166811, lng: 76.361225 };
 
-/* Maximum delivery distance from the kitchen, in km */
-const MAX_DELIVERY_KM = 1;
+/* Maximum delivery distance from the kitchen, in km (was 1 → now 3) */
+const MAX_DELIVERY_KM = 3;
 
-const isDeliverable = (pincode) => String(pincode || "").trim() === DELIVERY_PINCODE;
+const isDeliverable = (pincode) =>
+  DELIVERY_PINCODES.includes(String(pincode || "").trim());
 
 const assertDeliverable = (customer) => {
   if (isDeliverable(customer.pincode)) return;
   if (customer.pincode) {
     fail(
       400,
-      `Sorry, we deliver only to pincode ${DELIVERY_PINCODE}. Your pincode ${customer.pincode} is not valid for delivery. Please change your pincode in your Profile.`
+      `Sorry, we deliver only to these pincodes: ${DELIVERY_PINCODES.join(", ")}. Your pincode ${customer.pincode} is not valid for delivery. Please change your pincode in your Profile.`
     );
   }
-  fail(400, `We deliver only to pincode ${DELIVERY_PINCODE}. Please add your pincode in your Profile.`);
+  fail(
+    400,
+    `We deliver only to these pincodes: ${DELIVERY_PINCODES.join(", ")}. Please add your pincode in your Profile.`
+  );
 };
 
 const blank = (v) => v === undefined || v === null || String(v).trim() === "";
@@ -41,7 +52,6 @@ const sanitizeLocation = (body) => {
   return loc;
 };
 
-/* Straight-line distance in km (haversine) */
 const distanceKm = (lat1, lng1, lat2, lng2) => {
   const rad = (d) => (d * Math.PI) / 180;
   const dLat = rad(lat2 - lat1);
@@ -55,7 +65,6 @@ const distanceKm = (lat1, lng1, lat2, lng2) => {
 const distanceFromKitchen = (lat, lng) =>
   distanceKm(lat, lng, KITCHEN_LOCATION.lat, KITCHEN_LOCATION.lng);
 
-/* Finds the 6-digit pincode of a map point (OpenStreetMap Nominatim). Returns null if unknown. */
 const resolvePincode = async (lat, lng) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
@@ -79,8 +88,6 @@ const resolvePincode = async (lat, lng) => {
   }
 };
 
-/* Throws if the spot is too far from the kitchen or outside the delivery pincode.
-   Returns the verified pincode. */
 const assertLocationDeliverable = async (lat, lng) => {
   const km = distanceFromKitchen(lat, lng);
   if (km > MAX_DELIVERY_KM) {
@@ -97,14 +104,14 @@ const assertLocationDeliverable = async (lat, lng) => {
   if (!isDeliverable(pincode)) {
     fail(
       400,
-      `Sorry, we deliver only to pincode ${DELIVERY_PINCODE}. This location is in pincode ${pincode}, so it can't be used for delivery.`
+      `Sorry, we deliver only to these pincodes: ${DELIVERY_PINCODES.join(", ")}. This location is in pincode ${pincode}, so it can't be used for delivery.`
     );
   }
   return pincode;
 };
 
 module.exports = {
-  DELIVERY_PINCODE,
+  DELIVERY_PINCODES,
   KITCHEN_LOCATION,
   MAX_DELIVERY_KM,
   isDeliverable,
@@ -114,7 +121,8 @@ module.exports = {
   distanceFromKitchen,
   resolvePincode,
   assertLocationDeliverable,
-  // old names kept so any file still importing them keeps working
+  // old names kept for compatibility
+  DELIVERY_PINCODE: "682048",
   HOTEL_LOCATION: KITCHEN_LOCATION,
   distanceFromHotel: distanceFromKitchen,
 };
