@@ -25,6 +25,23 @@ const dayCost = (bc, lc, dc) => {
 
 const toCount = (v) => Math.max(0, Math.min(99, Math.floor(Number(v)) || 0));
 
+/* Per-meal delivery locations sent by the order form:
+   { breakfast: {lat,lng,address?,note?} | null, lunch: ..., dinner: ... }
+   Only meals that are actually ordered keep a location; everything else becomes null. */
+const validLoc = (l) =>
+  l && Number.isFinite(Number(l.lat)) && Number.isFinite(Number(l.lng));
+
+const cleanLocations = (raw, { bc, lc, dc }) => {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const pick = (loc, count) =>
+    count > 0 && validLoc(loc) ? { ...loc, lat: Number(loc.lat), lng: Number(loc.lng) } : null;
+  return {
+    breakfast: pick(src.breakfast, bc),
+    lunch: pick(src.lunch, lc),
+    dinner: pick(src.dinner, dc),
+  };
+};
+
 const ensureBalance = (customer, extra) => {
   if (extra > 0 && Number(customer.currentBalance) - extra <= 0) {
     fail(400, "Not enough balance. Your balance must stay above ₹0. Please add a payment first.");
@@ -69,7 +86,7 @@ const assertNoOrderOnDate = async (customer, date, exceptId) => {
 
 /* notify: true -> also email the customer an order confirmation (used for normal orders only;
    auto-order days are covered by one single auto-order email). */
-const placeOrder = async (customer, { date, bc, lc, dc, totalCost }, { notify = false } = {}) => {
+const placeOrder = async (customer, { date, bc, lc, dc, totalCost, locations }, { notify = false } = {}) => {
   const cost = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
   await assertNoOrderOnDate(customer, date);
   ensureBalance(customer, cost);
@@ -85,6 +102,7 @@ const placeOrder = async (customer, { date, bc, lc, dc, totalCost }, { notify = 
     lunchCount: lc,
     dinnerCount: dc,
     totalCost: cost,
+    ...(locations ? { locations } : {}),
   });
 
   const balanceBefore = Number(customer.currentBalance);
@@ -106,7 +124,7 @@ const placeOrder = async (customer, { date, bc, lc, dc, totalCost }, { notify = 
   return order;
 };
 
-const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost }) => {
+const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locations }) => {
   const cost = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
   const oldMeals = order.breakfastCount + order.lunchCount + order.dinnerCount;
   const delta = cost - order.totalCost;
@@ -121,6 +139,7 @@ const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost }) => 
   order.lunchCount = lc;
   order.dinnerCount = dc;
   order.totalCost = cost;
+  if (locations) order.locations = locations;
   await order.save();
 
   const balanceBefore = Number(customer.currentBalance);
@@ -174,7 +193,9 @@ exports.createOrder = async (req, res) => {
       assertOpen(dateKey(date), { breakfast: bc > 0, lunch: lc > 0, dinner: dc > 0 });
     }
 
-    const order = await placeOrder(customer, { date, bc, lc, dc }, { notify: true });
+    const locations = cleanLocations(req.body.locations, { bc, lc, dc });
+
+    const order = await placeOrder(customer, { date, bc, lc, dc, locations }, { notify: true });
     res.status(201).json(order);
   } catch (error) {
     sendError(res, error);
@@ -233,7 +254,18 @@ exports.updateMyOrder = async (req, res) => {
       return res.json({ deleted: true });
     }
 
-    await reviseOrder(customer, order, { bc: next.breakfast, lc: next.lunch, dc: next.dinner });
+    const locations = cleanLocations(req.body.locations, {
+      bc: next.breakfast,
+      lc: next.lunch,
+      dc: next.dinner,
+    });
+
+    await reviseOrder(customer, order, {
+      bc: next.breakfast,
+      lc: next.lunch,
+      dc: next.dinner,
+      locations,
+    });
     res.json(order);
   } catch (error) {
     sendError(res, error);
