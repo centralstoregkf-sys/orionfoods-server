@@ -12,7 +12,7 @@ const DELIVERY_PINCODES = [
 /* Kitchen: Golden Cassia Business Hotel, Kakkanad */
 const KITCHEN_LOCATION = { lat: 10.0166811, lng: 76.361225 };
 
-/* Maximum delivery distance from the kitchen, in km (was 1 → now 3) */
+/* Maximum delivery distance from the kitchen, in km */
 const MAX_DELIVERY_KM = 3;
 
 const isDeliverable = (pincode) =>
@@ -49,6 +49,10 @@ const sanitizeLocation = (body) => {
     const accuracy = Number(src.accuracy);
     if (Number.isFinite(accuracy) && accuracy >= 0) loc.accuracy = Math.round(accuracy);
   }
+  // optional address string coming from the frontend
+  if (!blank(src.address)) {
+    loc.address = String(src.address).trim().slice(0, 300);
+  }
   return loc;
 };
 
@@ -65,6 +69,7 @@ const distanceKm = (lat1, lng1, lat2, lng2) => {
 const distanceFromKitchen = (lat, lng) =>
   distanceKm(lat, lng, KITCHEN_LOCATION.lat, KITCHEN_LOCATION.lng);
 
+/* Finds the 6-digit pincode of a map point (OpenStreetMap Nominatim). Returns null if unknown. */
 const resolvePincode = async (lat, lng) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
@@ -73,21 +78,37 @@ const resolvePincode = async (lat, lng) => {
     const res = await fetch(url, {
       signal: controller.signal,
       headers: {
-        "User-Agent": "ORION-Foods/1.0 (meal ordering app)",
+        "User-Agent": "ORION-Foods/1.0 (meal ordering app; contact@orionfoods.local)",
         "Accept-Language": "en",
+        Accept: "application/json",
       },
     });
     if (!res.ok) return null;
     const data = await res.json();
-    const match = String((data && data.address && data.address.postcode) || "").match(/(\d{3})\s?(\d{3})/);
-    return match ? `${match[1]}${match[2]}` : null;
+
+    // try several possible fields Nominatim may return
+    const raw =
+      (data?.address?.postcode) ||
+      (data?.address?.postal_code) ||
+      "";
+    const digits = String(raw).replace(/\D/g, "");
+    // Indian pincode is 6 digits; take the first 6 if longer
+    if (digits.length >= 6) return digits.slice(0, 6);
+    return null;
   } catch (error) {
+    console.warn("resolvePincode failed:", error?.message || error);
     return null;
   } finally {
     clearTimeout(timer);
   }
 };
 
+/**
+ * Throws if the spot is too far from the kitchen.
+ * Tries to verify pincode via Nominatim, but if that fails we still allow
+ * the location when it is within MAX_DELIVERY_KM (Nominatim is often unreliable on cloud hosts).
+ * Returns the verified pincode or null.
+ */
 const assertLocationDeliverable = async (lat, lng) => {
   const km = distanceFromKitchen(lat, lng);
   if (km > MAX_DELIVERY_KM) {
@@ -98,16 +119,28 @@ const assertLocationDeliverable = async (lat, lng) => {
   }
 
   const pincode = await resolvePincode(lat, lng);
-  if (!pincode) {
-    fail(502, "Couldn't verify the pincode of this spot. Please move the pin a little and try again.");
+
+  if (pincode) {
+    if (!isDeliverable(pincode)) {
+      fail(
+        400,
+        `Sorry, we deliver only to these pincodes: ${DELIVERY_PINCODES.join(
+          ", "
+        )}. This location is in pincode ${pincode}, so it can't be used for delivery.`
+      );
+    }
+    return pincode;
   }
-  if (!isDeliverable(pincode)) {
-    fail(
-      400,
-      `Sorry, we deliver only to these pincodes: ${DELIVERY_PINCODES.join(", ")}. This location is in pincode ${pincode}, so it can't be used for delivery.`
-    );
-  }
-  return pincode;
+
+  // Nominatim failed or returned no postcode.
+  // Location is already within distance → allow it.
+  // (Customer's own profile pincode is still checked by assertDeliverable elsewhere.)
+  console.warn(
+    `Could not resolve pincode for ${lat},${lng} – allowing because distance ${km.toFixed(
+      2
+    )} km ≤ ${MAX_DELIVERY_KM} km`
+  );
+  return null;
 };
 
 module.exports = {
