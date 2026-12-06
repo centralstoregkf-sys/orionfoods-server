@@ -12,6 +12,17 @@ const sendEmail = require("../utils/sendEmail"); // adjust the path if your emai
 /* Email the customer when the balance reaches ₹500 or goes below it */
 const LOW_BALANCE_EMAIL_AT = sendEmail.LOW_BALANCE_EMAIL_AT;
 
+/* Normal order price when a day has breakfast + lunch + dinner together.
+   Change this one number if the full-day price ever changes. */
+const FULL_DAY_COMBO = 200;
+
+/* Normal order cost: every complete set of breakfast + lunch + dinner costs FULL_DAY_COMBO,
+   any remaining meals are charged at their normal price. Auto orders pass their own totalCost. */
+const dayCost = (bc, lc, dc) => {
+  const sets = Math.min(bc, lc, dc);
+  return sets * FULL_DAY_COMBO + normalCost(bc - sets, lc - sets, dc - sets);
+};
+
 const toCount = (v) => Math.max(0, Math.min(99, Math.floor(Number(v)) || 0));
 
 const ensureBalance = (customer, extra) => {
@@ -59,7 +70,7 @@ const assertNoOrderOnDate = async (customer, date, exceptId) => {
 /* notify: true -> also email the customer an order confirmation (used for normal orders only;
    auto-order days are covered by one single auto-order email). */
 const placeOrder = async (customer, { date, bc, lc, dc, totalCost }, { notify = false } = {}) => {
-  const cost = totalCost === undefined ? normalCost(bc, lc, dc) : totalCost;
+  const cost = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
   await assertNoOrderOnDate(customer, date);
   ensureBalance(customer, cost);
   const serviceId = await generateServiceId();
@@ -96,7 +107,7 @@ const placeOrder = async (customer, { date, bc, lc, dc, totalCost }, { notify = 
 };
 
 const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost }) => {
-  const cost = totalCost === undefined ? normalCost(bc, lc, dc) : totalCost;
+  const cost = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
   const oldMeals = order.breakfastCount + order.lunchCount + order.dinnerCount;
   const delta = cost - order.totalCost;
 
@@ -134,6 +145,8 @@ const removeOrder = async (customer, order) => {
 };
 
 exports.PRICE = PRICE;
+exports.FULL_DAY_COMBO = FULL_DAY_COMBO;
+exports.dayCost = dayCost;
 exports.placeOrder = placeOrder;
 exports.reviseOrder = reviseOrder;
 exports.removeOrder = removeOrder;
