@@ -1,11 +1,16 @@
 const express = require("express");
 const ExtraItem = require("../models/ExtraItem");
-// ⚠️ Use the same auth imports as your other route files
-const { protect, authorize } = require("../middleware/authMiddleware");
+const { protect } = require("../middleware/authMiddleware");
 const { fail, sendError } = require("../utils/httpError");
 
 const router = express.Router();
 const MEALS = ["breakfast", "lunch", "dinner"];
+
+/* admin check done here, so no other middleware name is needed */
+const adminOnly = (req, res, next) => {
+  if (req.user && req.user.role === "admin") return next();
+  return res.status(403).json({ message: "Admin access only" });
+};
 
 const clean = (b = {}) => {
   const name = String(b.name || "").trim().slice(0, 60);
@@ -30,7 +35,7 @@ router.get("/", protect, async (req, res) => {
   }
 });
 
-router.post("/", protect, authorize("admin"), async (req, res) => {
+router.post("/", protect, adminOnly, async (req, res) => {
   try {
     const item = await ExtraItem.create(clean(req.body));
     res.status(201).json(item);
@@ -39,7 +44,7 @@ router.post("/", protect, authorize("admin"), async (req, res) => {
   }
 });
 
-router.put("/:id", protect, authorize("admin"), async (req, res) => {
+router.put("/:id", protect, adminOnly, async (req, res) => {
   try {
     const item = await ExtraItem.findByIdAndUpdate(req.params.id, clean(req.body), {
       new: true,
@@ -52,7 +57,7 @@ router.put("/:id", protect, authorize("admin"), async (req, res) => {
   }
 });
 
-router.delete("/:id", protect, authorize("admin"), async (req, res) => {
+router.delete("/:id", protect, adminOnly, async (req, res) => {
   try {
     const item = await ExtraItem.findByIdAndDelete(req.params.id);
     if (!item) fail(404, "Extra item not found");
