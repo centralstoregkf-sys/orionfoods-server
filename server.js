@@ -39,7 +39,7 @@ try {
   console.warn("Could not load ./utils/autoOrderRunner:", err.message);
 }
 
-// ensure uploads dir
+
 const uploadsDir = path.join(__dirname, "uploads");
 if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir);
 
