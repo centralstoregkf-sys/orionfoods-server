@@ -13,6 +13,7 @@ const customerRoutes = require("./routes/customerRoutes");
 const orderRoutes = require("./routes/orderRoutes");
 const paymentRoutes = require("./routes/paymentRoutes");
 const autoOrderRoutes = require("./routes/autoOrderRoutes");
+const extraItemRoutes = require("./routes/extraItemRoutes");
 
 // --- Safe loader for auto-order scheduler ---
 let startAutoOrderScheduler = null;
@@ -54,6 +55,7 @@ app.use("/api/customers", customerRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/auto-orders", autoOrderRoutes);
+app.use("/api/extras", extraItemRoutes);
 
 app.get("/", (req, res) => res.json({ message: "Food ordering API running" }));
 
