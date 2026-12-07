@@ -1,6 +1,8 @@
+const mongoose = require("mongoose");
 const Order = require("../models/Order");
 const Customer = require("../models/Customer");
 const AutoPlan = require("../models/AutoPlan");
+const ExtraItem = require("../models/ExtraItem");
 const generateServiceId = require("../utils/serviceIdGenerator");
 const { PRICE, normalCost } = require("../utils/pricing");
 const { dateKey, assertOpen, todayIST } = require("../utils/cutoff");
@@ -19,7 +21,7 @@ const TWO_MEAL_COMBO = 145; // any two different meals
 /* Every complete set of B + L + D costs FULL_DAY_COMBO.
    Of what is left, every pair of two different meals costs TWO_MEAL_COMBO
    (or their normal price if that is cheaper). The rest is charged at normal price.
-   Auto orders pass their own totalCost. */
+   Auto orders pass their own totalCost. Extras are added on top of this. */
 const dayCost = (bc, lc, dc) => {
   const sets = Math.min(bc, lc, dc);
   const rest = { breakfast: bc - sets, lunch: lc - sets, dinner: dc - sets };
@@ -38,6 +40,73 @@ const dayCost = (bc, lc, dc) => {
 };
 
 const toCount = (v) => Math.max(0, Math.min(99, Math.floor(Number(v)) || 0));
+
+/* ---------- extra items (boiled egg, fish curry, ...) ----------
+   Request format: [{ itemId, meal, qty }]
+   Prices always come from the database (or from the order's own saved snapshot),
+   never from the client. */
+const MEAL_KEYS = ["breakfast", "lunch", "dinner"];
+const MAX_EXTRA_QTY = 20;
+
+const sumExtras = (list) =>
+  (list || []).reduce((t, e) => t + Number(e.price || 0) * Number(e.qty || 0), 0);
+
+const plainExtras = (list) =>
+  (list || []).map((e) => ({
+    itemId: e.itemId,
+    name: e.name,
+    price: e.price,
+    meal: e.meal,
+    qty: e.qty,
+  }));
+
+/* existing: the order's current extras. An item that is already on the order keeps its
+   saved name and price, even if the item was later hidden, deleted or re-priced. */
+const cleanExtras = async (raw, { bc, lc, dc }, existing = []) => {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const counts = { breakfast: bc, lunch: lc, dinner: dc };
+  const old = new Map((existing || []).map((e) => [`${e.meal}:${e.itemId}`, e]));
+
+  const wanted = new Map();
+  for (const r of raw) {
+    const meal = r && r.meal;
+    const id = String((r && r.itemId) || "");
+    const qty = Math.max(0, Math.min(MAX_EXTRA_QTY, Math.floor(Number(r && r.qty)) || 0));
+    if (!MEAL_KEYS.includes(meal) || !mongoose.isValidObjectId(id) || qty === 0) continue;
+    if (!(counts[meal] > 0)) continue; // extras only for meals that are really ordered
+    const key = `${meal}:${id}`;
+    const have = wanted.get(key) ? wanted.get(key).qty : 0;
+    wanted.set(key, { meal, id, qty: Math.min(MAX_EXTRA_QTY, have + qty) });
+  }
+  if (wanted.size === 0) return [];
+
+  const ids = [...new Set([...wanted.values()].map((w) => w.id))];
+  const items = await ExtraItem.find({ _id: { $in: ids } });
+  const byId = new Map(items.map((i) => [String(i._id), i]));
+
+  const out = [];
+  for (const [key, w] of wanted) {
+    const prev = old.get(key);
+    if (prev) {
+      out.push({ itemId: prev.itemId, name: prev.name, price: prev.price, meal: w.meal, qty: w.qty });
+      continue;
+    }
+    const item = byId.get(w.id);
+    if (!item || !item.active || !item.meals.includes(w.meal)) {
+      fail(400, `${item ? item.name : "This extra item"} is not available for ${w.meal}`);
+    }
+    out.push({ itemId: item._id, name: item.name, price: item.price, meal: w.meal, qty: w.qty });
+  }
+  return out;
+};
+
+/* a short signature of the extras of one meal, used to see if they changed */
+const extrasSig = (list, meal) =>
+  (list || [])
+    .filter((e) => e.meal === meal)
+    .map((e) => `${e.itemId}x${e.qty}`)
+    .sort()
+    .join("|");
 
 /* ---------- per-meal delivery locations ----------
    { breakfast: {lat,lng,address?,note?,accuracy?} | null, lunch: ..., dinner: ... }
@@ -116,9 +185,17 @@ const assertNoOrderOnDate = async (customer, date, exceptId) => {
 };
 
 /* notify: true -> also email the customer an order confirmation (used for normal orders only;
-   auto-order days are covered by one single auto-order email). */
-const placeOrder = async (customer, { date, bc, lc, dc, totalCost, locations }, { notify = false } = {}) => {
-  const cost = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
+   auto-order days are covered by one single auto-order email).
+   extras: cleaned extras (see cleanExtras). Their cost is added on top of the meal cost. */
+const placeOrder = async (
+  customer,
+  { date, bc, lc, dc, totalCost, locations, extras },
+  { notify = false } = {}
+) => {
+  const list = extras || [];
+  const extrasCost = sumExtras(list);
+  const base = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
+  const cost = base + extrasCost;
   await assertNoOrderOnDate(customer, date);
   ensureBalance(customer, cost);
   const serviceId = await generateServiceId();
@@ -133,6 +210,8 @@ const placeOrder = async (customer, { date, bc, lc, dc, totalCost, locations }, 
     lunchCount: lc,
     dinnerCount: dc,
     totalCost: cost,
+    extras: list,
+    extrasCost,
     ...(locations ? { locations } : {}),
   });
 
@@ -156,9 +235,18 @@ const placeOrder = async (customer, { date, bc, lc, dc, totalCost, locations }, 
 };
 
 /* locations: pass cleaned locations to replace them, or leave undefined to keep the
-   saved ones. Either way, a meal that is no longer ordered loses its location. */
-const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locations }) => {
-  const cost = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
+   saved ones. Either way, a meal that is no longer ordered loses its location.
+   extras: pass cleaned extras to replace them, or leave undefined to keep the saved ones.
+   Extras of a meal that is no longer ordered are dropped. */
+const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locations, extras }) => {
+  const meals = { breakfast: bc, lunch: lc, dinner: dc };
+  const nextExtras = (extras !== undefined ? extras : plainExtras(order.extras)).filter(
+    (e) => meals[e.meal] > 0
+  );
+  const extrasCost = sumExtras(nextExtras);
+
+  const base = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
+  const cost = base + extrasCost;
   const oldMeals = order.breakfastCount + order.lunchCount + order.dinnerCount;
   const delta = cost - order.totalCost;
 
@@ -172,6 +260,8 @@ const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locat
   order.lunchCount = lc;
   order.dinnerCount = dc;
   order.totalCost = cost;
+  order.extras = nextExtras;
+  order.extrasCost = extrasCost;
   order.locations = cleanLocations(locations || order.locations, { bc, lc, dc });
   order.markModified("locations");
   await order.save();
@@ -190,6 +280,7 @@ const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locat
   return order;
 };
 
+/* refunds the full totalCost, which already includes the extras */
 const removeOrder = async (customer, order) => {
   customer.totalMeals -= order.breakfastCount + order.lunchCount + order.dinnerCount;
   customer.currentBalance += order.totalCost;
@@ -237,7 +328,13 @@ exports.createOrder = async (req, res) => {
         : { breakfast: profileLoc, lunch: profileLoc, dinner: profileLoc };
     const locations = cleanLocations(rawLocations, { bc, lc, dc });
 
-    const order = await placeOrder(customer, { date, bc, lc, dc, locations }, { notify: true });
+    const extras = await cleanExtras(req.body.extras, { bc, lc, dc });
+
+    const order = await placeOrder(
+      customer,
+      { date, bc, lc, dc, locations, extras },
+      { notify: true }
+    );
     res.status(201).json(order);
   } catch (error) {
     sendError(res, error);
@@ -285,10 +382,21 @@ exports.updateMyOrder = async (req, res) => {
       dinner: toCount(req.body.dinnerCount),
     };
 
+    /* extras sent -> replace them; not sent -> keep the saved ones */
+    const nextExtras = Array.isArray(req.body.extras)
+      ? await cleanExtras(
+          req.body.extras,
+          { bc: next.breakfast, lc: next.lunch, dc: next.dinner },
+          order.extras
+        )
+      : undefined;
+    const extrasChanged = (meal) =>
+      nextExtras !== undefined && extrasSig(order.extras, meal) !== extrasSig(nextExtras, meal);
+
     assertOpen(date, {
-      breakfast: next.breakfast !== order.breakfastCount,
-      lunch: next.lunch !== order.lunchCount,
-      dinner: next.dinner !== order.dinnerCount,
+      breakfast: next.breakfast !== order.breakfastCount || extrasChanged("breakfast"),
+      lunch: next.lunch !== order.lunchCount || extrasChanged("lunch"),
+      dinner: next.dinner !== order.dinnerCount || extrasChanged("dinner"),
     });
 
     if (next.breakfast + next.lunch + next.dinner === 0) {
@@ -311,6 +419,7 @@ exports.updateMyOrder = async (req, res) => {
       lc: next.lunch,
       dc: next.dinner,
       locations,
+      extras: nextExtras,
     });
     res.json(order);
   } catch (error) {
@@ -327,11 +436,21 @@ exports.updateOrder = async (req, res) => {
     if (!customer) fail(404, "Customer missing");
 
     const { date, breakfastCount, lunchCount, dinnerCount } = req.body;
+    const bc = toCount(breakfastCount);
+    const lc = toCount(lunchCount);
+    const dc = toCount(dinnerCount);
+
+    /* extras not sent (admin edit form) -> the order keeps its saved extras */
+    const extras = Array.isArray(req.body.extras)
+      ? await cleanExtras(req.body.extras, { bc, lc, dc }, order.extras)
+      : undefined;
+
     await reviseOrder(customer, order, {
       date: date || undefined,
-      bc: toCount(breakfastCount),
-      lc: toCount(lunchCount),
-      dc: toCount(dinnerCount),
+      bc,
+      lc,
+      dc,
+      extras,
     });
 
     res.json(order);
