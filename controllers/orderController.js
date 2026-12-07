@@ -12,33 +12,64 @@ const sendEmail = require("../utils/sendEmail"); // adjust the path if your emai
 /* Email the customer when the balance reaches ₹500 or goes below it */
 const LOW_BALANCE_EMAIL_AT = sendEmail.LOW_BALANCE_EMAIL_AT;
 
-/* Normal order price when a day has breakfast + lunch + dinner together.
-   Change this one number if the full-day price ever changes. */
-const FULL_DAY_COMBO = 200;
+/* Day prices (must match the order form on the frontend). */
+const FULL_DAY_COMBO = 200; // breakfast + lunch + dinner
+const TWO_MEAL_COMBO = 145; // any two different meals
 
-/* Normal order cost: every complete set of breakfast + lunch + dinner costs FULL_DAY_COMBO,
-   any remaining meals are charged at their normal price. Auto orders pass their own totalCost. */
+/* Every complete set of B + L + D costs FULL_DAY_COMBO.
+   Of what is left, every pair of two different meals costs TWO_MEAL_COMBO
+   (or their normal price if that is cheaper). The rest is charged at normal price.
+   Auto orders pass their own totalCost. */
 const dayCost = (bc, lc, dc) => {
   const sets = Math.min(bc, lc, dc);
-  return sets * FULL_DAY_COMBO + normalCost(bc - sets, lc - sets, dc - sets);
+  const rest = { breakfast: bc - sets, lunch: lc - sets, dinner: dc - sets };
+  let total = sets * FULL_DAY_COMBO;
+
+  const kinds = Object.keys(rest).filter((k) => rest[k] > 0);
+  if (kinds.length === 2) {
+    const [m1, m2] = kinds;
+    const pairs = Math.min(rest[m1], rest[m2]);
+    total += pairs * Math.min(TWO_MEAL_COMBO, PRICE[m1] + PRICE[m2]);
+    rest[m1] -= pairs;
+    rest[m2] -= pairs;
+  }
+
+  return total + normalCost(rest.breakfast, rest.lunch, rest.dinner);
 };
 
 const toCount = (v) => Math.max(0, Math.min(99, Math.floor(Number(v)) || 0));
 
-/* Per-meal delivery locations sent by the order form:
-   { breakfast: {lat,lng,address?,note?} | null, lunch: ..., dinner: ... }
-   Only meals that are actually ordered keep a location; everything else becomes null. */
+/* ---------- per-meal delivery locations ----------
+   { breakfast: {lat,lng,address?,note?,accuracy?} | null, lunch: ..., dinner: ... }
+   Only meals that are really ordered keep a location, everything else becomes null.
+   Only known, cleaned fields are stored. */
 const validLoc = (l) =>
-  l && Number.isFinite(Number(l.lat)) && Number.isFinite(Number(l.lng));
+  l &&
+  Number.isFinite(Number(l.lat)) &&
+  Number.isFinite(Number(l.lng)) &&
+  Math.abs(Number(l.lat)) <= 90 &&
+  Math.abs(Number(l.lng)) <= 180;
+
+const clip = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+
+const cleanLoc = (l) => {
+  if (!validLoc(l)) return null;
+  const out = { lat: Number(l.lat), lng: Number(l.lng) };
+  const address = clip(l.address, 300);
+  const note = clip(l.note, 200);
+  const accuracy = Number(l.accuracy);
+  if (address) out.address = address;
+  if (note) out.note = note;
+  if (Number.isFinite(accuracy) && accuracy > 0) out.accuracy = Math.round(accuracy);
+  return out;
+};
 
 const cleanLocations = (raw, { bc, lc, dc }) => {
   const src = raw && typeof raw === "object" ? raw : {};
-  const pick = (loc, count) =>
-    count > 0 && validLoc(loc) ? { ...loc, lat: Number(loc.lat), lng: Number(loc.lng) } : null;
   return {
-    breakfast: pick(src.breakfast, bc),
-    lunch: pick(src.lunch, lc),
-    dinner: pick(src.dinner, dc),
+    breakfast: bc > 0 ? cleanLoc(src.breakfast) : null,
+    lunch: lc > 0 ? cleanLoc(src.lunch) : null,
+    dinner: dc > 0 ? cleanLoc(src.dinner) : null,
   };
 };
 
@@ -124,6 +155,8 @@ const placeOrder = async (customer, { date, bc, lc, dc, totalCost, locations }, 
   return order;
 };
 
+/* locations: pass cleaned locations to replace them, or leave undefined to keep the
+   saved ones. Either way, a meal that is no longer ordered loses its location. */
 const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locations }) => {
   const cost = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
   const oldMeals = order.breakfastCount + order.lunchCount + order.dinnerCount;
@@ -139,7 +172,8 @@ const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locat
   order.lunchCount = lc;
   order.dinnerCount = dc;
   order.totalCost = cost;
-  if (locations) order.locations = locations;
+  order.locations = cleanLocations(locations || order.locations, { bc, lc, dc });
+  order.markModified("locations");
   await order.save();
 
   const balanceBefore = Number(customer.currentBalance);
@@ -165,6 +199,7 @@ const removeOrder = async (customer, order) => {
 
 exports.PRICE = PRICE;
 exports.FULL_DAY_COMBO = FULL_DAY_COMBO;
+exports.TWO_MEAL_COMBO = TWO_MEAL_COMBO;
 exports.dayCost = dayCost;
 exports.placeOrder = placeOrder;
 exports.reviseOrder = reviseOrder;
@@ -193,7 +228,14 @@ exports.createOrder = async (req, res) => {
       assertOpen(dateKey(date), { breakfast: bc > 0, lunch: lc > 0, dinner: dc > 0 });
     }
 
-    const locations = cleanLocations(req.body.locations, { bc, lc, dc });
+    /* the order form sends a location per meal; if none is sent (e.g. admin adds an
+       order), the customer's saved profile location is used for every meal */
+    const profileLoc = customer.location;
+    const rawLocations =
+      req.body.locations && typeof req.body.locations === "object"
+        ? req.body.locations
+        : { breakfast: profileLoc, lunch: profileLoc, dinner: profileLoc };
+    const locations = cleanLocations(rawLocations, { bc, lc, dc });
 
     const order = await placeOrder(customer, { date, bc, lc, dc, locations }, { notify: true });
     res.status(201).json(order);
@@ -254,11 +296,15 @@ exports.updateMyOrder = async (req, res) => {
       return res.json({ deleted: true });
     }
 
-    const locations = cleanLocations(req.body.locations, {
-      bc: next.breakfast,
-      lc: next.lunch,
-      dc: next.dinner,
-    });
+    /* locations sent -> replace them; not sent -> keep the saved ones */
+    const locations =
+      req.body.locations && typeof req.body.locations === "object"
+        ? cleanLocations(req.body.locations, {
+            bc: next.breakfast,
+            lc: next.lunch,
+            dc: next.dinner,
+          })
+        : undefined;
 
     await reviseOrder(customer, order, {
       bc: next.breakfast,
