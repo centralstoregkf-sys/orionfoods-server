@@ -9,17 +9,9 @@ const removeTempFile = (file) => {
   if (file?.path) fs.unlink(file.path, () => {});
 };
 
-/* Optional ?page=&limit= . Without them the newest `defaultLimit` records are returned
-   (still an array, so the frontend keeps working). */
-const paging = (query, defaultLimit) => {
-  const limit = Math.min(1000, Math.max(1, Number(query.limit) || defaultLimit));
-  const page = Math.max(1, Number(query.page) || 1);
-  return { limit, skip: (page - 1) * limit };
-};
-
 // @desc Create a payment
 //  - customer: screenshot required, saved as "processing"
-//  - admin: any customer (via `customer` id), screenshot optional, saved as "confirmed"
+//  - admin: any customer (via customer id), screenshot optional, saved as "confirmed"
 exports.createPayment = async (req, res) => {
   try {
     const { amount, customer: customerRef } = req.body;
@@ -37,8 +29,8 @@ exports.createPayment = async (req, res) => {
 
     const customer =
       isAdmin && customerRef
-        ? await Customer.findById(customerRef).select("_id customerId").lean()
-        : await Customer.findOne({ user: req.user._id }).select("_id customerId").lean();
+        ? await Customer.findById(customerRef)
+        : await Customer.findOne({ user: req.user._id });
 
     if (!customer) {
       removeTempFile(req.file);
@@ -48,14 +40,11 @@ exports.createPayment = async (req, res) => {
     // upload to cloudinary from disk (only if a file was sent)
     let screenshot = "";
     if (req.file) {
-      try {
-        const result = await cloudinary.uploader.upload(req.file.path, {
-          folder: "food-ordering-payments",
-        });
-        screenshot = result.secure_url;
-      } finally {
-        removeTempFile(req.file); // async, also runs if the upload fails
-      }
+      const result = await cloudinary.uploader.upload(req.file.path, {
+        folder: "food-ordering-payments",
+      });
+      fs.unlinkSync(req.file.path);
+      screenshot = result.secure_url;
     }
 
     const payment = await Payment.create({
@@ -66,28 +55,20 @@ exports.createPayment = async (req, res) => {
       status: isAdmin ? "confirmed" : "processing",
     });
 
-    // Balances update immediately, as per requirement (atomic, no full document save)
-    const updated = await Customer.findOneAndUpdate(
-      { _id: customer._id },
-      {
-        $inc: {
-          openingBalance: amt,
-          currentBalance: amt,
-          ...(isAdmin ? { totalPaymentsReceived: amt } : {}), // already confirmed
-        },
-      },
-      { new: true }
-    );
+    // Balances update immediately, as per requirement
+    customer.openingBalance += amt;
+    customer.currentBalance += amt;
+    if (isAdmin) customer.totalPaymentsReceived += amt; // already confirmed
+    await customer.save();
 
     // Email if balance is still below the minimum after this payment
-    if (updated) notifyAfterPayment(updated);
+    notifyAfterPayment(customer);
 
     // Phone push if balance is still below the minimum after this payment
-    if (updated) pushIfBelowMin(updated);
+    pushIfBelowMin(customer);
 
     res.status(201).json(payment);
   } catch (error) {
-    removeTempFile(req.file);
     console.error(error);
     res.status(500).json({ message: error.message });
   }
@@ -96,15 +77,11 @@ exports.createPayment = async (req, res) => {
 // @desc Get my payments (customer)
 exports.getMyPayments = async (req, res) => {
   try {
-    const customer = await Customer.findOne({ user: req.user._id }).select("_id").lean();
+    const customer = await Customer.findOne({ user: req.user._id });
     if (!customer) return res.status(404).json({ message: "Not found" });
-
-    const { limit, skip } = paging(req.query, 200);
-    const payments = await Payment.find({ customer: customer._id })
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean();
+    const payments = await Payment.find({ customer: customer._id }).sort({
+      createdAt: -1,
+    });
     res.json(payments);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -114,13 +91,9 @@ exports.getMyPayments = async (req, res) => {
 // @desc Get all payments (admin)
 exports.getAllPayments = async (req, res) => {
   try {
-    const { limit, skip } = paging(req.query, 300);
     const payments = await Payment.find()
-      .populate("customer", "name customerId phone email")
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean();
+      .populate("customer")
+      .sort({ createdAt: -1 });
     res.json(payments);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -135,10 +108,11 @@ exports.updatePaymentStatus = async (req, res) => {
     if (!payment) return res.status(404).json({ message: "Not found" });
 
     if (status === "confirmed" && payment.status !== "confirmed") {
-      await Customer.updateOne(
-        { _id: payment.customer },
-        { $inc: { totalPaymentsReceived: payment.amount } }
-      );
+      const customer = await Customer.findById(payment.customer);
+      if (customer) {
+        customer.totalPaymentsReceived += payment.amount;
+        await customer.save();
+      }
     }
 
     payment.status = status;
