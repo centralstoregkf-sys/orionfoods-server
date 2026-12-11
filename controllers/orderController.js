@@ -41,6 +41,14 @@ const dayCost = (bc, lc, dc) => {
 
 const toCount = (v) => Math.max(0, Math.min(99, Math.floor(Number(v)) || 0));
 
+/* Optional ?page=&limit= . Without them the newest `defaultLimit` records are returned
+   (still an array, so the frontend keeps working). */
+const paging = (query, defaultLimit) => {
+  const limit = Math.min(1000, Math.max(1, Number(query.limit) || defaultLimit));
+  const page = Math.max(1, Number(query.page) || 1);
+  return { limit, skip: (page - 1) * limit };
+};
+
 /* ---------- extra items (boiled egg, fish curry, ...) ----------
    Request format: [{ itemId, meal, qty }]
    Prices always come from the database (or from the order's own saved snapshot),
@@ -81,7 +89,7 @@ const cleanExtras = async (raw, { bc, lc, dc }, existing = []) => {
   if (wanted.size === 0) return [];
 
   const ids = [...new Set([...wanted.values()].map((w) => w.id))];
-  const items = await ExtraItem.find({ _id: { $in: ids } });
+  const items = await ExtraItem.find({ _id: { $in: ids } }).lean();
   const byId = new Map(items.map((i) => [String(i._id), i]));
 
   const out = [];
@@ -92,7 +100,7 @@ const cleanExtras = async (raw, { bc, lc, dc }, existing = []) => {
       continue;
     }
     const item = byId.get(w.id);
-    if (!item || !item.active || !item.meals.includes(w.meal)) {
+    if (!item || !item.active || !(item.meals || []).includes(w.meal)) {
       fail(400, `${item ? item.name : "This extra item"} is not available for ${w.meal}`);
     }
     out.push({ itemId: item._id, name: item.name, price: item.price, meal: w.meal, qty: w.qty });
@@ -142,9 +150,47 @@ const cleanLocations = (raw, { bc, lc, dc }) => {
   };
 };
 
-const ensureBalance = (customer, extra) => {
-  if (extra > 0 && Number(customer.currentBalance) - extra <= 0) {
-    fail(400, "Not enough balance. Your balance must stay above ₹0. Please add a payment first.");
+/* ---------- balance changes (atomic) ----------
+   One database operation checks the balance AND changes it, so two orders placed at the
+   same moment can never both pass the check. The in-memory `customer` is kept in sync
+   so the code that uses it afterwards (push / email) sees the new values.
+   delta > 0 charges the customer, delta < 0 refunds. Returns the balance before the change. */
+const NOT_ENOUGH_BALANCE =
+  "Not enough balance. Your balance must stay above ₹0. Please add a payment first.";
+
+const chargeCustomer = async (customer, delta, mealsDelta) => {
+  const filter = { _id: customer._id };
+  if (delta > 0) filter.currentBalance = { $gt: delta }; // balance must stay above ₹0
+
+  const updated = await Customer.findOneAndUpdate(
+    filter,
+    { $inc: { currentBalance: -delta, totalMeals: mealsDelta } },
+    { new: true }
+  );
+  if (!updated) {
+    if (delta > 0) fail(400, NOT_ENOUGH_BALANCE);
+    fail(404, "Customer profile not found");
+  }
+
+  customer.currentBalance = updated.currentBalance;
+  customer.totalMeals = updated.totalMeals;
+  return Number(updated.currentBalance) + delta;
+};
+
+/* undo of chargeCustomer when the order could not be saved */
+const refundCustomer = async (customer, delta, mealsDelta) => {
+  try {
+    const updated = await Customer.findOneAndUpdate(
+      { _id: customer._id },
+      { $inc: { currentBalance: delta, totalMeals: -mealsDelta } },
+      { new: true }
+    );
+    if (updated) {
+      customer.currentBalance = updated.currentBalance;
+      customer.totalMeals = updated.totalMeals;
+    }
+  } catch (err) {
+    console.error("Balance rollback failed:", customer._id, delta, err.message);
   }
 };
 
@@ -169,11 +215,21 @@ const emailIfCrossedMinimum = (customer, balanceBefore) => {
     .catch((err) => console.error("Low balance email mark failed:", err.message));
 };
 
-/* One order per customer per date. Pass exceptId when moving an existing order. */
+/* One order per customer per date. Pass exceptId when moving an existing order.
+   Only orders close to that date are loaded (not the whole history), then the exact
+   date key is compared. */
 const assertNoOrderOnDate = async (customer, date, exceptId) => {
   const key = dateKey(date);
-  const orders = await Order.find({ customer: customer._id }).select("date");
-  const clash = orders.some(
+  const t = new Date(date).getTime();
+
+  const filter = { customer: customer._id };
+  if (Number.isFinite(t)) {
+    const WINDOW = 36 * 60 * 60 * 1000; // covers any timezone / IST offset
+    filter.date = { $gte: new Date(t - WINDOW), $lte: new Date(t + WINDOW) };
+  }
+
+  const near = await Order.find(filter).select("date").lean();
+  const clash = near.some(
     (o) => String(o._id) !== String(exceptId || "") && dateKey(o.date) === key
   );
   if (clash) {
@@ -196,30 +252,34 @@ const placeOrder = async (
   const extrasCost = sumExtras(list);
   const base = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
   const cost = base + extrasCost;
+  const meals = bc + lc + dc;
+
   await assertNoOrderOnDate(customer, date);
-  ensureBalance(customer, cost);
   const serviceId = await generateServiceId();
 
-  const order = await Order.create({
-    serviceId,
-    customer: customer._id,
-    customerId: customer.customerId,
-    email: customer.email,
-    date,
-    breakfastCount: bc,
-    lunchCount: lc,
-    dinnerCount: dc,
-    totalCost: cost,
-    extras: list,
-    extrasCost,
-    ...(locations ? { locations } : {}),
-  });
+  // check + take the money in one atomic step
+  const balanceBefore = await chargeCustomer(customer, cost, meals);
 
-  const balanceBefore = Number(customer.currentBalance);
-
-  customer.totalMeals += bc + lc + dc;
-  customer.currentBalance -= cost;
-  await customer.save();
+  let order;
+  try {
+    order = await Order.create({
+      serviceId,
+      customer: customer._id,
+      customerId: customer.customerId,
+      email: customer.email,
+      date,
+      breakfastCount: bc,
+      lunchCount: lc,
+      dinnerCount: dc,
+      totalCost: cost,
+      extras: list,
+      extrasCost,
+      ...(locations ? { locations } : {}),
+    });
+  } catch (err) {
+    await refundCustomer(customer, cost, meals); // order not saved -> give the money back
+    throw err;
+  }
 
   // Order confirmation email (normal orders)
   if (notify && customer.email) {
@@ -248,29 +308,32 @@ const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locat
   const base = totalCost === undefined ? dayCost(bc, lc, dc) : totalCost;
   const cost = base + extrasCost;
   const oldMeals = order.breakfastCount + order.lunchCount + order.dinnerCount;
+  const newMeals = bc + lc + dc;
   const delta = cost - order.totalCost;
+  const mealsDelta = newMeals - oldMeals;
 
   if (date && dateKey(date) !== dateKey(order.date)) {
     await assertNoOrderOnDate(customer, date, order._id);
   }
-  ensureBalance(customer, delta);
 
-  if (date) order.date = date;
-  order.breakfastCount = bc;
-  order.lunchCount = lc;
-  order.dinnerCount = dc;
-  order.totalCost = cost;
-  order.extras = nextExtras;
-  order.extrasCost = extrasCost;
-  order.locations = cleanLocations(locations || order.locations, { bc, lc, dc });
-  order.markModified("locations");
-  await order.save();
+  // check + change the balance in one atomic step
+  const balanceBefore = await chargeCustomer(customer, delta, mealsDelta);
 
-  const balanceBefore = Number(customer.currentBalance);
-
-  customer.totalMeals += bc + lc + dc - oldMeals;
-  customer.currentBalance -= delta;
-  await customer.save();
+  try {
+    if (date) order.date = date;
+    order.breakfastCount = bc;
+    order.lunchCount = lc;
+    order.dinnerCount = dc;
+    order.totalCost = cost;
+    order.extras = nextExtras;
+    order.extrasCost = extrasCost;
+    order.locations = cleanLocations(locations || order.locations, { bc, lc, dc });
+    order.markModified("locations");
+    await order.save();
+  } catch (err) {
+    await refundCustomer(customer, delta, mealsDelta); // order not saved -> undo the balance change
+    throw err;
+  }
 
   // Phone push if this change pushed the balance below the minimum
   pushIfCrossedBelowMin(customer, balanceBefore);
@@ -280,12 +343,22 @@ const reviseOrder = async (customer, order, { date, bc, lc, dc, totalCost, locat
   return order;
 };
 
-/* refunds the full totalCost, which already includes the extras */
+/* refunds the full totalCost, which already includes the extras.
+   The order is deleted first; if it was already gone (double click) nothing is refunded twice. */
 const removeOrder = async (customer, order) => {
-  customer.totalMeals -= order.breakfastCount + order.lunchCount + order.dinnerCount;
-  customer.currentBalance += order.totalCost;
-  await customer.save();
-  await Order.findByIdAndDelete(order._id);
+  const deleted = await Order.findByIdAndDelete(order._id);
+  if (!deleted) return;
+
+  const meals = order.breakfastCount + order.lunchCount + order.dinnerCount;
+  const updated = await Customer.findOneAndUpdate(
+    { _id: customer._id },
+    { $inc: { currentBalance: order.totalCost, totalMeals: -meals } },
+    { new: true }
+  );
+  if (updated) {
+    customer.currentBalance = updated.currentBalance;
+    customer.totalMeals = updated.totalMeals;
+  }
 };
 
 exports.PRICE = PRICE;
@@ -343,10 +416,15 @@ exports.createOrder = async (req, res) => {
 
 exports.getMyOrders = async (req, res) => {
   try {
-    const customer = await Customer.findOne({ user: req.user._id });
+    const customer = await Customer.findOne({ user: req.user._id }).select("_id").lean();
     if (!customer) return res.status(404).json({ message: "Not found" });
 
-    const orders = await Order.find({ customer: customer._id }).sort({ createdAt: -1 });
+    const { limit, skip } = paging(req.query, 200);
+    const orders = await Order.find({ customer: customer._id })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
     res.json(orders);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -355,9 +433,13 @@ exports.getMyOrders = async (req, res) => {
 
 exports.getAllOrders = async (req, res) => {
   try {
+    const { limit, skip } = paging(req.query, 500);
     const orders = await Order.find()
       .populate("customer", "name customerId phone email address pincode location")
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
     res.json(orders);
   } catch (error) {
     res.status(500).json({ message: error.message });
