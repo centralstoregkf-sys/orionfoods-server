@@ -3,14 +3,6 @@ const User = require("../models/User");
 const { fail, sendError } = require("../utils/httpError");
 const { sanitizeLocation, assertLocationDeliverable } = require("../utils/delivery");
 
-/* Optional ?page=&limit= . Without them the newest 500 records are returned (still an array,
-   so the frontend keeps working). */
-const paging = (query, defaultLimit = 500) => {
-  const limit = Math.min(1000, Math.max(1, Number(query.limit) || defaultLimit));
-  const page = Math.max(1, Number(query.page) || 1);
-  return { limit, skip: (page - 1) * limit };
-};
-
 /* Validates the pin's pincode, saves the location and syncs the pincode to Customer + User */
 const saveLocation = async (customer, body) => {
   const loc = sanitizeLocation(body);
@@ -28,7 +20,7 @@ const saveLocation = async (customer, body) => {
 
 exports.getMyProfile = async (req, res) => {
   try {
-    const customer = await Customer.findOne({ user: req.user._id }).lean();
+    const customer = await Customer.findOne({ user: req.user._id });
     if (!customer) {
       return res.status(404).json({ message: "Customer profile not found" });
     }
@@ -47,7 +39,7 @@ exports.updateMyProfile = async (req, res) => {
 
     const name = String(req.body.name || "").trim();
     const phone = String(req.body.phone || "").trim();
-    const email = String(req.body.email || "").trim().toLowerCase();
+    const email = String(req.body.email || "").trim();
     const address = String(req.body.address || "").trim();
     const pincode = String(req.body.pincode || "").trim();
 
@@ -66,10 +58,8 @@ exports.updateMyProfile = async (req, res) => {
       return res.status(400).json({ message: "Enter a valid 6-digit pincode" });
     }
 
-    if (email !== String(customer.email || "").toLowerCase()) {
-      const taken = await User.findOne({ email, _id: { $ne: req.user._id } })
-        .select("_id")
-        .lean();
+    if (email !== customer.email) {
+      const taken = await User.findOne({ email, _id: { $ne: req.user._id } });
       if (taken) return res.status(400).json({ message: "This email is already in use" });
     }
 
@@ -78,12 +68,9 @@ exports.updateMyProfile = async (req, res) => {
     customer.email = email;
     customer.address = address;
     customer.pincode = pincode;
+    await customer.save();
 
-    // the two writes do not depend on each other, so run them together
-    await Promise.all([
-      customer.save(),
-      User.findByIdAndUpdate(req.user._id, { name, email, phone, address, pincode }),
-    ]);
+    await User.findByIdAndUpdate(req.user._id, { name, email, phone, address, pincode });
 
     res.json(customer);
   } catch (error) {
@@ -117,12 +104,7 @@ exports.updateCustomerLocation = async (req, res) => {
 
 exports.getAllCustomers = async (req, res) => {
   try {
-    const { limit, skip } = paging(req.query);
-    const customers = await Customer.find()
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean();
+    const customers = await Customer.find().sort({ createdAt: -1 });
     res.json(customers);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -131,7 +113,7 @@ exports.getAllCustomers = async (req, res) => {
 
 exports.getCustomerById = async (req, res) => {
   try {
-    const customer = await Customer.findById(req.params.id).lean();
+    const customer = await Customer.findById(req.params.id);
     if (!customer) return res.status(404).json({ message: "Not found" });
     res.json(customer);
   } catch (error) {
@@ -139,24 +121,9 @@ exports.getCustomerById = async (req, res) => {
   }
 };
 
-/* Only these fields can be edited here. Balance fields (currentBalance, openingBalance,
-   totalMeals, totalPaymentsReceived) change only through orders and payments.
-   Add more names to this list if your admin edit form needs them. */
-const EDITABLE_FIELDS = ["name", "phone", "email", "address", "pincode"];
-
 exports.updateCustomer = async (req, res) => {
   try {
-    const update = {};
-    for (const key of EDITABLE_FIELDS) {
-      if (req.body[key] !== undefined) update[key] = String(req.body[key]).trim();
-    }
-    if (update.email) update.email = update.email.toLowerCase();
-    if (update.pincode !== undefined && !/^\d{6}$/.test(update.pincode)) {
-      return res.status(400).json({ message: "Enter a valid 6-digit pincode" });
-    }
-
-    const customer = await Customer.findByIdAndUpdate(req.params.id, update, { new: true });
-    if (!customer) return res.status(404).json({ message: "Not found" });
+    const customer = await Customer.findByIdAndUpdate(req.params.id, req.body, { new: true });
     res.json(customer);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -165,12 +132,10 @@ exports.updateCustomer = async (req, res) => {
 
 exports.deleteCustomer = async (req, res) => {
   try {
-    const customer = await Customer.findById(req.params.id).select("user").lean();
+    const customer = await Customer.findById(req.params.id);
     if (!customer) return res.status(404).json({ message: "Not found" });
-    await Promise.all([
-      User.findByIdAndDelete(customer.user),
-      Customer.findByIdAndDelete(req.params.id),
-    ]);
+    await User.findByIdAndDelete(customer.user);
+    await Customer.findByIdAndDelete(req.params.id);
     res.json({ message: "Customer deleted" });
   } catch (error) {
     res.status(500).json({ message: error.message });
