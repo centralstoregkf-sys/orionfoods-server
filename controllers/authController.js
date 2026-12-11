@@ -1,15 +1,47 @@
 const { OAuth2Client } = require("google-auth-library");
 const User = require("../models/User");
 const Customer = require("../models/Customer");
+const Counter = require("../models/Counter");
 const generateToken = require("../utils/generateToken");
 const sendEmail = require("../utils/sendEmail");
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
+const normalizeEmail = (v) => String(v || "").trim().toLowerCase();
+
+/* Finds a user by email. Also tries the raw value so old accounts that were saved with
+   capital letters can still log in. */
+const findUserByEmail = (rawEmail) => {
+  const raw = String(rawEmail || "").trim();
+  const lower = raw.toLowerCase();
+  return User.findOne({ email: { $in: lower === raw ? [lower] : [lower, raw] } });
+};
+
+/* Atomic customer ID: CUST-10001, CUST-10002 ...
+   First time it runs it starts from the current number of customers, so the sequence
+   continues exactly where the old countDocuments() logic was. */
+const nextCustomerId = async () => {
+  const inc = () =>
+    Counter.findOneAndUpdate({ _id: "customer" }, { $inc: { seq: 1 } }, { new: true });
+
+  let counter = await inc();
+  if (!counter) {
+    const count = await Customer.countDocuments();
+    try {
+      counter = await Counter.create({ _id: "customer", seq: count + 1 });
+    } catch (err) {
+      // another request created it at the same moment
+      counter = await inc();
+    }
+  }
+  return `CUST-${10000 + counter.seq}`;
+};
+
 // @desc Register a user (customer signup / all roles create)
 exports.register = async (req, res) => {
   try {
-    const { name, email, password, phone, address, pincode, role } = req.body;
+    const { name, password, phone, address, pincode, role } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!name || !email || !password) {
       return res.status(400).json({ message: "Please add all required fields" });
@@ -28,7 +60,7 @@ exports.register = async (req, res) => {
       }
     }
 
-    const exists = await User.findOne({ email });
+    const exists = await findUserByEmail(email).select("_id").lean();
     if (exists) {
       return res.status(400).json({ message: "User already exists" });
     }
@@ -45,8 +77,7 @@ exports.register = async (req, res) => {
 
     // If customer, create a Customer profile doc
     if (user.role === "customer") {
-      const count = await Customer.countDocuments();
-      const customerId = `CUST-${10001 + count}`;
+      const customerId = await nextCustomerId();
       await Customer.create({
         user: user._id,
         customerId,
@@ -73,6 +104,9 @@ exports.register = async (req, res) => {
       token: generateToken(user._id),
     });
   } catch (error) {
+    if (error && error.code === 11000) {
+      return res.status(400).json({ message: "User already exists" });
+    }
     console.error(error);
     res.status(500).json({ message: error.message });
   }
@@ -81,9 +115,9 @@ exports.register = async (req, res) => {
 // @desc Login user
 exports.login = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { password } = req.body;
 
-    const user = await User.findOne({ email });
+    const user = await findUserByEmail(req.body.email);
     if (!user) {
       return res.status(400).json({ message: "Invalid credentials" });
     }
@@ -127,8 +161,7 @@ exports.googleLogin = async (req, res) => {
       return res.status(400).json({ message: "Google account email is not verified" });
     }
 
-    const email = payload.email.toLowerCase();
-    const user = await User.findOne({ email });
+    const user = await findUserByEmail(payload.email);
 
     // Not registered -> do NOT create an account
     if (!user) {
@@ -157,7 +190,7 @@ exports.googleLogin = async (req, res) => {
 // @desc Get current user
 exports.getMe = async (req, res) => {
   try {
-    const user = await User.findById(req.user._id).select("-password");
+    const user = await User.findById(req.user._id).select("-password").lean();
     res.json(user);
   } catch (error) {
     res.status(500).json({ message: error.message });
