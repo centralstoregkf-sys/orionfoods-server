@@ -216,22 +216,15 @@ const emailIfCrossedMinimum = (customer, balanceBefore) => {
 };
 
 /* One order per customer per date. Pass exceptId when moving an existing order.
-   Only orders close to that date are loaded (not the whole history), then the exact
-   date key is compared. */
+   Order.date is a String (YYYY-MM-DD), so it is matched directly in the database
+   (uses the { customer, date } index) instead of loading the whole history. */
 const assertNoOrderOnDate = async (customer, date, exceptId) => {
   const key = dateKey(date);
-  const t = new Date(date).getTime();
 
-  const filter = { customer: customer._id };
-  if (Number.isFinite(t)) {
-    const WINDOW = 36 * 60 * 60 * 1000; // covers any timezone / IST offset
-    filter.date = { $gte: new Date(t - WINDOW), $lte: new Date(t + WINDOW) };
-  }
+  const filter = { customer: customer._id, date: { $in: [...new Set([key, String(date)])] } };
+  if (exceptId) filter._id = { $ne: exceptId };
 
-  const near = await Order.find(filter).select("date").lean();
-  const clash = near.some(
-    (o) => String(o._id) !== String(exceptId || "") && dateKey(o.date) === key
-  );
+  const clash = await Order.exists(filter);
   if (clash) {
     fail(
       400,
